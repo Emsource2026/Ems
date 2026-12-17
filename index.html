@@ -179,6 +179,9 @@
           ifsc: 'HDFC0000123',
           upiId: 'apexlive@hdfcbank',
           authorizedSignatory: 'For Apex Live & Event Productions Pvt. Ltd.',
+          challanStartNo: 1,
+          piStartNo: 1,
+          invoiceStartNo: 1,
           logoBase64: '',
           signatureBase64: ''
         },
@@ -711,10 +714,17 @@
         const ym = `${String(now.getFullYear()).slice(-2)}${String(now.getMonth() + 1).padStart(2, '0')}`;
         const prefixMap = { Challan: 'DC', PI: 'PI', Invoice: 'INV' };
         const fieldMap = { Challan: 'challanNo', PI: 'piNo', Invoice: 'invoiceNo' };
+        const startMap = {
+          Challan: Number(db.firmDetails?.challanStartNo) || 1,
+          PI: Number(db.firmDetails?.piStartNo) || 1,
+          Invoice: Number(db.firmDetails?.invoiceStartNo) || 1
+        };
         const prefix = prefixMap[stage] || 'DOC';
         const field = fieldMap[stage];
+        const startNo = Math.max(1, Math.floor(startMap[stage]));
         const count = db.documents.filter((d) => Boolean(d[field])).length;
-        return `${prefix}-${ym}-${String(count + 1).padStart(3, '0')}`;
+        const nextNum = startNo + count;
+        return `${prefix}-${ym}-${String(nextNum).padStart(3, '0')}`;
       }
 
       function resolveRateForCustomerItem(customerId, itemId) {
@@ -2036,6 +2046,24 @@
                   <div class="sm:col-span-2">
                     <label class="block text-xs font-semibold text-slate-700 mb-1">Authorized Signatory Line</label>
                     <input name="authorizedSignatory" type="text" value="${escapeHtml(f.authorizedSignatory)}" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+                  </div>
+                  <div class="sm:col-span-3 pt-4 border-t border-slate-200">
+                    <h3 class="text-sm font-bold text-slate-900 mb-1">Document Starting Numbers</h3>
+                    <p class="text-xs text-slate-500 mb-3">Set the starting sequence number for new Challans, PIs, and Tax Invoices (e.g. 101 generates DC-2612-101, PI-2612-101, INV-2612-101).</p>
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                      <div>
+                        <label class="block text-xs font-semibold text-slate-700 mb-1">Challan Starting No.</label>
+                        <input name="challanStartNo" type="number" min="1" step="1" value="${escapeHtml(f.challanStartNo || 1)}" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+                      </div>
+                      <div>
+                        <label class="block text-xs font-semibold text-slate-700 mb-1">PI Starting No.</label>
+                        <input name="piStartNo" type="number" min="1" step="1" value="${escapeHtml(f.piStartNo || 1)}" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+                      </div>
+                      <div>
+                        <label class="block text-xs font-semibold text-slate-700 mb-1">Invoice Starting No.</label>
+                        <input name="invoiceStartNo" type="number" min="1" step="1" value="${escapeHtml(f.invoiceStartNo || 1)}" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+                      </div>
+                    </div>
                   </div>
                   <div class="sm:col-span-3 flex justify-end pt-2">
                     <button type="submit" class="px-5 py-2 rounded-xl text-sm font-semibold bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer">
@@ -3429,7 +3457,11 @@
             e.preventDefault();
             const fd = new FormData(firmForm);
             for (const [k, v] of fd.entries()) {
-              db.firmDetails[k] = String(v || '').trim();
+              if (k === 'challanStartNo' || k === 'piStartNo' || k === 'invoiceStartNo') {
+                db.firmDetails[k] = Math.max(1, parseInt(String(v || '1'), 10) || 1);
+              } else {
+                db.firmDetails[k] = String(v || '').trim();
+              }
             }
             saveDb();
             notify('Firm details saved.');
