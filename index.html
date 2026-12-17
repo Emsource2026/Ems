@@ -1222,11 +1222,13 @@
                     if (doc.docStage === 'Invoice' && doc.status === 'Draft') {
                       workflowBtns += `<button data-action="wf" data-id="${doc.id}" data-wf="CONFIRM_INVOICE" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-600 hover:bg-sky-700 text-white cursor-pointer">Confirm Invoice</button>`;
                     }
-                    if (doc.status === 'Confirmed') {
+                    if (doc.docStage === 'Invoice' && doc.status === 'Confirmed') {
                       workflowBtns += `<button data-action="wf" data-id="${doc.id}" data-wf="ISSUE" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-teal-600 hover:bg-teal-700 text-white cursor-pointer">Issue</button>`;
                     }
                     if (doc.status !== 'Cancelled') {
                       workflowBtns += `<button data-action="wf" data-id="${doc.id}" data-wf="CANCEL" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 cursor-pointer">Cancel</button>`;
+                    } else {
+                      workflowBtns += `<button data-action="wf" data-id="${doc.id}" data-wf="RESTORE" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 cursor-pointer">Restore to Draft</button>`;
                     }
 
                     return `
@@ -1408,6 +1410,11 @@
                                       ? `<button data-action="wf" data-id="${doc.id}" data-wf="CONVERT_TO_PI" class="px-2 py-1 rounded text-xs font-semibold bg-indigo-600 text-white cursor-pointer">Convert to PI</button>`
                                       : ''
                                   }
+                                  ${
+                                    doc.status === 'Cancelled'
+                                      ? `<button data-action="wf" data-id="${doc.id}" data-wf="RESTORE" class="px-2 py-1 rounded text-xs font-semibold bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 cursor-pointer">Restore</button>`
+                                      : `<button data-action="wf" data-id="${doc.id}" data-wf="CANCEL" class="px-2 py-1 rounded text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200 cursor-pointer">Cancel</button>`
+                                  }
                                   <button data-action="edit-doc" data-id="${doc.id}" class="px-2 py-1 rounded text-xs font-semibold border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer">Edit</button>
                                   <button data-action="print-doc" data-id="${doc.id}" class="px-2 py-1 rounded text-xs font-semibold bg-slate-900 text-white cursor-pointer">PDF</button>
                                 </td>
@@ -1495,6 +1502,11 @@
                                     doc.docStage === 'PI' && doc.status === 'Confirmed'
                                       ? `<button data-action="wf" data-id="${doc.id}" data-wf="CONVERT_TO_INVOICE" class="px-2 py-1 rounded text-xs font-semibold bg-emerald-600 text-white cursor-pointer">Convert to Inv</button>`
                                       : ''
+                                  }
+                                  ${
+                                    doc.status === 'Cancelled'
+                                      ? `<button data-action="wf" data-id="${doc.id}" data-wf="RESTORE" class="px-2 py-1 rounded text-xs font-semibold bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 cursor-pointer">Restore</button>`
+                                      : `<button data-action="wf" data-id="${doc.id}" data-wf="CANCEL" class="px-2 py-1 rounded text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200 cursor-pointer">Cancel</button>`
                                   }
                                   <button data-action="edit-doc" data-id="${doc.id}" class="px-2 py-1 rounded text-xs font-semibold border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer">Edit</button>
                                   <button data-action="print-doc" data-id="${doc.id}" class="px-2 py-1 rounded text-xs font-semibold bg-slate-900 text-white cursor-pointer">PDF</button>
@@ -1600,7 +1612,7 @@
                                   ${
                                     doc.status !== 'Cancelled'
                                       ? `<button data-action="wf" data-id="${doc.id}" data-wf="CANCEL" class="px-2 py-1 rounded text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200 cursor-pointer">Cancel</button>`
-                                      : ''
+                                      : `<button data-action="wf" data-id="${doc.id}" data-wf="RESTORE" class="px-2 py-1 rounded text-xs font-semibold bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 cursor-pointer">Restore</button>`
                                   }
                                   <button data-action="edit-doc" data-id="${doc.id}" class="px-2 py-1 rounded text-xs font-semibold border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer">Edit</button>
                                   <button data-action="print-doc" data-id="${doc.id}" class="px-2 py-1 rounded text-xs font-semibold bg-slate-900 text-white cursor-pointer">PDF</button>
@@ -3109,6 +3121,7 @@
                 if (wf === 'CONFIRM_INVOICE') return { ...d, status: 'Confirmed' };
                 if (wf === 'ISSUE') return { ...d, status: 'Issued' };
                 if (wf === 'CANCEL') return { ...d, status: 'Cancelled' };
+                if (wf === 'RESTORE') return { ...d, status: 'Draft' };
                 return d;
               });
 
@@ -3124,7 +3137,7 @@
                 });
               }
               saveDb();
-              notify('Document status updated.');
+              notify(wf === 'RESTORE' ? 'Document restored to Draft.' : 'Document status updated.');
             } else if (act === 'delete-doc') {
               db.documents = db.documents.filter((d) => d.id !== id);
               saveDb();
