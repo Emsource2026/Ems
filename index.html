@@ -48,6 +48,7 @@
       // =========================================================================
       const STORAGE_KEY = 'billing_studio_standalone_html_v1';
       const DRIVE_CONFIG_KEY = 'billing_studio_drive_config_html_v1';
+      const DRIVE_TOKEN_KEY = 'billing_studio_drive_token_html_v1';
       const BACKUP_META_KEY = 'billing_studio_backup_meta_html_v1';
       const DRIVE_FILE_NAME = 'InvoiceStudio_Sync_Data.json';
       const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
@@ -159,6 +160,125 @@
         } catch {
           return null;
         }
+      }
+
+      // =========================================================================
+      // CORE BILLING CALCULATIONS, SEQUENCING & GIS LOADER
+      // =========================================================================
+      function computeLineAmount(line) {
+        const rate = Number(line?.rate) || 0;
+        const days = Number(line?.noOfDays) || 0;
+        const qty = Number(line?.qty) || 0;
+        return rate * days * qty;
+      }
+
+      function extractStatePrefix(stateCode) {
+        const m = String(stateCode || '').trim().match(/^(\d{2})/);
+        return m ? m[1] : String(stateCode || '').trim().toLowerCase();
+      }
+
+      function computeDocumentTotals(doc, firmStateCode = '', customerStateCode = '') {
+        const lines = Array.isArray(doc?.items) ? doc.items : [];
+        let itemsSubTotal = 0;
+        for (const line of lines) {
+          itemsSubTotal += computeLineAmount(line);
+        }
+        const transportationAmount = Number(doc?.transportationAmount) || 0;
+        const subTotal = itemsSubTotal + transportationAmount;
+        const gstSlab = 18;
+        const taxAmount = (subTotal * gstSlab) / 100;
+        const firmSt = extractStatePrefix(firmStateCode);
+        const custSt = extractStatePrefix(customerStateCode);
+        const isInterState = Boolean(firmSt && custSt && firmSt !== custSt);
+        const cgstAmount = isInterState ? 0 : taxAmount / 2;
+        const sgstAmount = isInterState ? 0 : taxAmount / 2;
+        const igstAmount = isInterState ? taxAmount : 0;
+        const grandTotal = subTotal + taxAmount;
+        return {
+          itemsSubTotal,
+          transportationAmount,
+          subTotal,
+          gstSlab,
+          taxAmount,
+          isInterState,
+          cgstAmount,
+          sgstAmount,
+          igstAmount,
+          grandTotal
+        };
+      }
+
+      function generateNextDocNumber(stage) {
+        const now = new Date();
+        const ym = `${String(now.getFullYear()).slice(-2)}${String(now.getMonth() + 1).padStart(2, '0')}`;
+        const prefixMap = { Challan: 'DC', PI: 'PI', Invoice: 'INV' };
+        const fieldMap = { Challan: 'challanNo', PI: 'piNo', Invoice: 'invoiceNo' };
+        const startMap = {
+          Challan: Number(db.firmDetails?.challanStartNo) || 1,
+          PI: Number(db.firmDetails?.piStartNo) || 1,
+          Invoice: Number(db.firmDetails?.invoiceStartNo) || 1
+        };
+        const prefix = prefixMap[stage] || 'DOC';
+        const field = fieldMap[stage];
+        const startNo = Math.max(1, startMap[stage] || 1);
+        const existingCount = (db.documents || []).filter((d) => Boolean(d[field])).length;
+        const nextSeq = String(startNo + existingCount).padStart(3, '0');
+        return `${prefix}-${ym}-${nextSeq}`;
+      }
+
+      function resolveRateForCustomerItem(customerId, itemId) {
+        const baseItem = (db.items || []).find((it) => it.id === itemId);
+        if (!baseItem) return { rate: 0, isCustom: false };
+        if (customerId) {
+          const custom = (db.customerRates || []).find(
+            (r) => r.customerId === customerId && r.itemId === itemId
+          );
+          if (custom && Number.isFinite(Number(custom.specialRate))) {
+            return { rate: Number(custom.specialRate), isCustom: true };
+          }
+        }
+        return { rate: Number(baseItem.standardRate) || 0, isCustom: false };
+      }
+
+      function loadGisScript() {
+        return new Promise((resolve, reject) => {
+          try {
+            if (typeof window !== 'undefined' && window.google?.accounts?.oauth2) {
+              resolve(window.google);
+              return;
+            }
+            const existing = document.querySelector(`script[src="${GIS_SCRIPT_URL}"]`);
+            if (existing) {
+              existing.addEventListener('load', () => {
+                if (window.google?.accounts?.oauth2) resolve(window.google);
+                else reject(new Error('Google Identity Services loaded without oauth2 client.'));
+              });
+              existing.addEventListener('error', () => {
+                reject(new Error('Failed to load Google Identity Services script.'));
+              });
+              return;
+            }
+            const script = document.createElement('script');
+            script.src = GIS_SCRIPT_URL;
+            script.async = true;
+            script.defer = true;
+            const timer = setTimeout(() => {
+              reject(new Error('Timed out while loading Google Identity Services.'));
+            }, 10000);
+            script.onload = () => {
+              clearTimeout(timer);
+              if (window.google?.accounts?.oauth2) resolve(window.google);
+              else reject(new Error('Google OAuth2 client unavailable after script load.'));
+            };
+            script.onerror = () => {
+              clearTimeout(timer);
+              reject(new Error('Network or sandbox blocked Google Identity Services script.'));
+            };
+            document.head.appendChild(script);
+          } catch (err) {
+            reject(err);
+          }
+        });
       }
 
       // =========================================================================
@@ -424,6 +544,8 @@
             return {
               clientId: String(p.clientId || '').trim(),
               fileName: String(p.fileName || DRIVE_FILE_NAME).trim() || DRIVE_FILE_NAME,
+              folderPath: String(p.folderPath || '').trim(),
+              folderId: String(p.folderId || '').trim(),
               autoLoadOnSignIn: p.autoLoadOnSignIn !== false,
               autoSaveOnEdit: Boolean(p.autoSaveOnEdit),
               lastSyncedAt: p.lastSyncedAt || '',
@@ -437,6 +559,8 @@
         return {
           clientId: '',
           fileName: DRIVE_FILE_NAME,
+          folderPath: '',
+          folderId: '',
           autoLoadOnSignIn: true,
           autoSaveOnEdit: false,
           lastSyncedAt: '',
@@ -444,6 +568,30 @@
           userEmail: ''
         };
       })();
+
+      // Load saved Google Drive OAuth token (so closing & reopening browser keeps you signed in until token expires)
+      function loadSavedDriveToken() {
+        try {
+          const raw = localStorage.getItem(DRIVE_TOKEN_KEY);
+          if (raw) {
+            const p = JSON.parse(raw);
+            if (p && p.accessToken && Number(p.expiresAt) > Date.now() + 5000) {
+              return { accessToken: p.accessToken, expiresAt: Number(p.expiresAt) };
+            }
+          }
+        } catch (e) {}
+        return { accessToken: '', expiresAt: 0 };
+      }
+
+      function saveDriveToken(accessToken, expiresAt) {
+        try {
+          if (accessToken && expiresAt) {
+            localStorage.setItem(DRIVE_TOKEN_KEY, JSON.stringify({ accessToken, expiresAt }));
+          } else {
+            localStorage.removeItem(DRIVE_TOKEN_KEY);
+          }
+        } catch (e) {}
+      }
 
       // Load backup reminder metadata (tracks last JSON backup & unsaved local edits)
       let backupMeta = (() => {
@@ -567,18 +715,22 @@
         showDriveModal: false,
         clientIdDraft: driveConfig.clientId,
         driveFileNameDraft: driveConfig.fileName,
+        driveFolderPathDraft: driveConfig.folderPath,
         syncConfigJsonDraft: '',
         shareableSyncUrlDraft: '',
         showSyncConfigTransfer: false,
         pendingDriveLoad: null,
-        driveSession: {
-          accessToken: '',
-          expiresAt: 0,
-          isConnecting: false,
-          isSyncing: false,
-          statusMessage: 'Local storage active',
-          errorMessage: ''
-        },
+        driveSession: (() => {
+          const savedTok = loadSavedDriveToken();
+          return {
+            accessToken: savedTok.accessToken,
+            expiresAt: savedTok.expiresAt,
+            isConnecting: false,
+            isSyncing: false,
+            statusMessage: savedTok.accessToken ? 'Connected to Google Drive (Restored)' : 'Local storage active',
+            errorMessage: ''
+          };
+        })(),
         toast: null
       };
 
@@ -661,123 +813,66 @@
           if (cfg && typeof cfg === 'object') {
             if (cfg.clientId) driveConfig.clientId = String(cfg.clientId).trim();
             if (cfg.fileName) driveConfig.fileName = String(cfg.fileName).trim() || DRIVE_FILE_NAME;
+            if (cfg.folderPath !== undefined) driveConfig.folderPath = String(cfg.folderPath || '').trim();
             if (typeof cfg.autoLoadOnSignIn === 'boolean') driveConfig.autoLoadOnSignIn = cfg.autoLoadOnSignIn;
             if (typeof cfg.autoSaveOnEdit === 'boolean') driveConfig.autoSaveOnEdit = cfg.autoSaveOnEdit;
             ui.clientIdDraft = driveConfig.clientId;
             ui.driveFileNameDraft = driveConfig.fileName;
+            ui.driveFolderPathDraft = driveConfig.folderPath;
             saveDriveCfg();
           }
         }
       })();
+      async function ensureDriveFolderPath(token, folderPathStr) {
+        const parts = String(folderPathStr || '')
+          .split('/')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (parts.length === 0) return '';
 
-      // =========================================================================
-      // BILLING & TAX CALCULATIONS
-      // =========================================================================
-      function computeLineAmount(line) {
-        return (Number(line.rate) || 0) * (Number(line.noOfDays) || 0) * (Number(line.qty) || 0);
-      }
-
-      function extractStatePrefix(stateCode) {
-        const m = String(stateCode || '').trim().match(/^(\d{2})/);
-        return m ? m[1] : String(stateCode || '').trim().toLowerCase();
-      }
-
-      function computeDocumentTotals(doc, firmStateCode = '', customerStateCode = '') {
-        const lines = Array.isArray(doc?.items) ? doc.items : [];
-        let itemsSubTotal = 0;
-        for (const l of lines) itemsSubTotal += computeLineAmount(l);
-        const transportationAmount = Number(doc?.transportationAmount) || 0;
-        const subTotal = itemsSubTotal + transportationAmount;
-        const taxAmount = (subTotal * 18) / 100;
-        const firmSt = extractStatePrefix(firmStateCode);
-        const custSt = extractStatePrefix(customerStateCode);
-        const isInterState = Boolean(firmSt && custSt && firmSt !== custSt);
-        const cgstAmount = isInterState ? 0 : taxAmount / 2;
-        const sgstAmount = isInterState ? 0 : taxAmount / 2;
-        const igstAmount = isInterState ? taxAmount : 0;
-        const grandTotal = subTotal + taxAmount;
-        return {
-          itemsSubTotal,
-          transportationAmount,
-          subTotal,
-          taxAmount,
-          isInterState,
-          cgstAmount,
-          sgstAmount,
-          igstAmount,
-          grandTotal
-        };
-      }
-
-      function generateNextDocNumber(stage) {
-        const now = new Date();
-        const ym = `${String(now.getFullYear()).slice(-2)}${String(now.getMonth() + 1).padStart(2, '0')}`;
-        const prefixMap = { Challan: 'DC', PI: 'PI', Invoice: 'INV' };
-        const fieldMap = { Challan: 'challanNo', PI: 'piNo', Invoice: 'invoiceNo' };
-        const startMap = {
-          Challan: Number(db.firmDetails?.challanStartNo) || 1,
-          PI: Number(db.firmDetails?.piStartNo) || 1,
-          Invoice: Number(db.firmDetails?.invoiceStartNo) || 1
-        };
-        const prefix = prefixMap[stage] || 'DOC';
-        const field = fieldMap[stage];
-        const startNo = Math.max(1, Math.floor(startMap[stage]));
-        const count = db.documents.filter((d) => Boolean(d[field])).length;
-        const nextNum = startNo + count;
-        return `${prefix}-${ym}-${String(nextNum).padStart(3, '0')}`;
-      }
-
-      function resolveRateForCustomerItem(customerId, itemId) {
-        const baseItem = db.items.find((i) => i.id === itemId);
-        if (!baseItem) return { rate: 0, isCustom: false };
-        if (customerId) {
-          const custom = db.customerRates.find(
-            (r) => r.customerId === customerId && r.itemId === itemId
+        let parentId = 'root';
+        for (const folderName of parts) {
+          const safeName = folderName.replace(/'/g, "\\'");
+          const q = encodeURIComponent(
+            `name = '${safeName}' and mimeType = 'application/vnd.google-apps.folder' and '${parentId}' in parents and trashed = false`
           );
-          if (custom && Number.isFinite(Number(custom.specialRate))) {
-            return { rate: Number(custom.specialRate), isCustom: true };
+          const searchUrl = `${DRIVE_FILES_API_URL}?q=${q}&fields=files(id,name)&spaces=drive&pageSize=5`;
+          const sRes = await fetch(searchUrl, {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          if (!sRes.ok) throw new Error(`Drive folder search failed (${sRes.status})`);
+          const sData = await sRes.json();
+          if (sData.files && sData.files[0]?.id) {
+            parentId = sData.files[0].id;
+          } else {
+            const cRes = await fetch(DRIVE_FILES_API_URL, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                name: folderName,
+                mimeType: 'application/vnd.google-apps.folder',
+                parents: [parentId]
+              })
+            });
+            if (!cRes.ok) {
+              const errText = await cRes.text().catch(() => '');
+              throw new Error(`Drive folder create failed (${cRes.status}): ${errText || cRes.statusText}`);
+            }
+            const created = await cRes.json();
+            parentId = created.id;
           }
         }
-        return { rate: Number(baseItem.standardRate) || 0, isCustom: false };
+        return parentId;
       }
 
-      // =========================================================================
-      // GOOGLE DRIVE REST & GIS HELPERS (FULL URLS)
-      // =========================================================================
-      function loadGisScript() {
-        return new Promise((resolve, reject) => {
-          if (window.google?.accounts?.oauth2) {
-            resolve(window.google);
-            return;
-          }
-          const existing = document.querySelector(`script[src="${GIS_SCRIPT_URL}"]`);
-          if (existing) {
-            existing.addEventListener('load', () => resolve(window.google));
-            existing.addEventListener('error', () => reject(new Error('Failed to load Google Sign-In script.')));
-            return;
-          }
-          const script = document.createElement('script');
-          script.src = GIS_SCRIPT_URL;
-          script.async = true;
-          script.defer = true;
-          const timer = setTimeout(() => reject(new Error('Timed out loading Google Sign-In.')), 10000);
-          script.onload = () => {
-            clearTimeout(timer);
-            if (window.google?.accounts?.oauth2) resolve(window.google);
-            else reject(new Error('Google OAuth2 unavailable.'));
-          };
-          script.onerror = () => {
-            clearTimeout(timer);
-            reject(new Error('Blocked or offline: cannot load Google Sign-In script.'));
-          };
-          document.head.appendChild(script);
-        });
-      }
-
-      async function findDriveSyncFile(token, fileName) {
+      async function findDriveSyncFile(token, fileName, folderId = '') {
         const safeName = fileName.replace(/'/g, "\\'");
-        const q = encodeURIComponent(`name = '${safeName}' and mimeType = 'application/json' and trashed = false`);
-        const url = `${DRIVE_FILES_API_URL}?q=${q}&fields=files(id,name,modifiedTime)&spaces=drive&pageSize=10`;
+        const parentClause = folderId ? ` and '${folderId}' in parents` : '';
+        const q = encodeURIComponent(`name = '${safeName}'${parentClause} and trashed = false`);
+        const url = `${DRIVE_FILES_API_URL}?q=${q}&fields=files(id,name,modifiedTime,parents)&spaces=drive&pageSize=10`;
         const res = await fetch(url, {
           headers: { Authorization: `Bearer ${token}` }
         });
@@ -795,7 +890,7 @@
         return res.json();
       }
 
-      async function upsertDriveJsonFile(token, payload, existingFileId, fileName) {
+      async function upsertDriveJsonFile(token, payload, existingFileId, fileName, parentFolderId = '') {
         const wrapper = {
           app: 'EventServiceBillingStudio',
           version: 1,
@@ -814,14 +909,20 @@
             },
             body: content
           });
-          if (!res.ok) throw new Error(`Drive update failed (${res.status})`);
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            throw new Error(`Drive update failed (${res.status}): ${errText || res.statusText}`);
+          }
           return res.json();
         }
+
+        const metadata = { name: fileName, mimeType: 'application/json' };
+        if (parentFolderId) metadata.parents = [parentFolderId];
 
         const boundary = `-------BillingStudio_${Date.now().toString(36)}`;
         const body =
           `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
-          `${JSON.stringify({ name: fileName, mimeType: 'application/json' })}\r\n` +
+          `${JSON.stringify(metadata)}\r\n` +
           `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
           `${content}\r\n--${boundary}--`;
 
@@ -834,7 +935,10 @@
           },
           body
         });
-        if (!res.ok) throw new Error(`Drive create failed (${res.status})`);
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          throw new Error(`Drive create failed (${res.status}): ${errText || res.statusText}`);
+        }
         return res.json();
       }
 
@@ -847,23 +951,39 @@
           return;
         }
         const fileName = driveConfig.fileName || DRIVE_FILE_NAME;
+        const folderPath = (driveConfig.folderPath || '').trim();
         ui.driveSession.isSyncing = true;
-        ui.driveSession.statusMessage = `Saving ${fileName} to Drive...`;
+        ui.driveSession.statusMessage = `Saving ${fileName} to Drive${folderPath ? ` (${folderPath})` : ''}...`;
         render();
         try {
+          let folderId = '';
+          if (folderPath) {
+            folderId = await ensureDriveFolderPath(token, folderPath);
+            driveConfig.folderId = folderId;
+          }
           let fileId = driveConfig.driveFileId;
           if (!fileId) {
-            const found = await findDriveSyncFile(token, fileName);
+            const found = await findDriveSyncFile(token, fileName, folderId);
             if (found?.id) fileId = found.id;
           }
-          const meta = await upsertDriveJsonFile(token, db, fileId, fileName);
+          let meta;
+          try {
+            meta = await upsertDriveJsonFile(token, db, fileId, fileName, folderId);
+          } catch (errUpdate) {
+            if (fileId) {
+              const foundAgain = await findDriveSyncFile(token, fileName, folderId);
+              meta = await upsertDriveJsonFile(token, db, foundAgain?.id || '', fileName, folderId);
+            } else {
+              throw errUpdate;
+            }
+          }
           driveConfig.driveFileId = meta.id || fileId;
           driveConfig.lastSyncedAt = new Date().toISOString();
           saveDriveCfg();
           ui.driveSession.isSyncing = false;
           ui.driveSession.statusMessage = 'Synced to Google Drive';
           ui.driveSession.errorMessage = '';
-          notify(`Saved "${fileName}" to Google Drive.`);
+          notify(`Saved "${fileName}" to Google Drive${folderPath ? ` / ${folderPath}` : ''}.`);
         } catch (err) {
           ui.driveSession.isSyncing = false;
           ui.driveSession.statusMessage = 'Drive sync error';
@@ -881,11 +1001,21 @@
           return;
         }
         const fileName = driveConfig.fileName || DRIVE_FILE_NAME;
+        const folderPath = (driveConfig.folderPath || '').trim();
         ui.driveSession.isSyncing = true;
         ui.driveSession.statusMessage = `Checking Drive for ${fileName}...`;
         render();
         try {
-          const fileMeta = await findDriveSyncFile(token, fileName);
+          let folderId = driveConfig.folderId || '';
+          if (folderPath) {
+            folderId = await ensureDriveFolderPath(token, folderPath);
+            driveConfig.folderId = folderId;
+          }
+          let fileMeta = await findDriveSyncFile(token, fileName, folderId);
+          // Fallback: search anywhere in Drive if not found inside folder path
+          if (!fileMeta?.id && folderId) {
+            fileMeta = await findDriveSyncFile(token, fileName, '');
+          }
           if (!fileMeta?.id) {
             ui.driveSession.isSyncing = false;
             ui.driveSession.statusMessage = 'Connected (No sync file yet)';
@@ -913,17 +1043,19 @@
         }
       }
 
-      async function handleGoogleSignIn(postAction = 'load') {
+      async function handleGoogleSignIn(postAction = 'load', silentOnly = false) {
         const clientId = (ui.clientIdDraft || driveConfig.clientId || '').trim();
         if (!clientId) {
-          ui.showDriveModal = true;
-          notify('Enter your Google Cloud OAuth 2.0 Client ID first.', 'error');
+          if (!silentOnly) {
+            ui.showDriveModal = true;
+            notify('Enter your Google Cloud OAuth 2.0 Client ID first.', 'error');
+          }
           return;
         }
         driveConfig.clientId = clientId;
         saveDriveCfg();
         ui.driveSession.isConnecting = true;
-        ui.driveSession.statusMessage = 'Loading Google Sign-In...';
+        ui.driveSession.statusMessage = silentOnly ? 'Reconnecting to Google Drive...' : 'Loading Google Sign-In...';
         render();
         try {
           const googleObj = await loadGisScript();
@@ -933,12 +1065,19 @@
             callback: async (resp) => {
               if (!resp || resp.error || !resp.access_token) {
                 ui.driveSession.isConnecting = false;
-                ui.driveSession.errorMessage = resp?.error_description || resp?.error || 'Sign-in cancelled.';
-                notify(ui.driveSession.errorMessage, 'error');
+                if (!silentOnly) {
+                  ui.driveSession.errorMessage = resp?.error_description || resp?.error || 'Sign-in cancelled.';
+                  notify(ui.driveSession.errorMessage, 'error');
+                } else {
+                  ui.driveSession.statusMessage = 'Local storage active (Click to reconnect)';
+                  render();
+                }
                 return;
               }
+              const expiresAt = Date.now() + (Number(resp.expires_in) || 3500) * 1000;
               ui.driveSession.accessToken = resp.access_token;
-              ui.driveSession.expiresAt = Date.now() + (Number(resp.expires_in) || 3500) * 1000;
+              ui.driveSession.expiresAt = expiresAt;
+              saveDriveToken(resp.access_token, expiresAt);
               ui.driveSession.isConnecting = false;
               ui.driveSession.statusMessage = 'Signed in with Google Drive';
               ui.driveSession.errorMessage = '';
@@ -954,16 +1093,22 @@
                   }
                 }
               } catch (e) {}
-              notify('Signed in with Google Drive.');
+              if (!silentOnly) notify('Signed in with Google Drive.');
               if (postAction === 'save') await performSaveToDrive(resp.access_token);
               else if (postAction === 'load' && driveConfig.autoLoadOnSignIn) await performLoadFromDrive(resp.access_token);
+              else render();
             }
           });
-          tokenClient.requestAccessToken({ prompt: 'consent' });
+          tokenClient.requestAccessToken({ prompt: silentOnly ? '' : 'select_account' });
         } catch (err) {
           ui.driveSession.isConnecting = false;
-          ui.driveSession.errorMessage = err.message || 'Google Sign-In unavailable.';
-          notify(ui.driveSession.errorMessage, 'error');
+          if (!silentOnly) {
+            ui.driveSession.errorMessage = err.message || 'Google Sign-In unavailable.';
+            notify(ui.driveSession.errorMessage, 'error');
+          } else {
+            ui.driveSession.statusMessage = 'Local storage active';
+            render();
+          }
         }
       }
 
@@ -2550,16 +2695,21 @@
                         <label class="block text-xs font-semibold text-slate-700 mb-1">Drive Sync File Name</label>
                         <input id="drive-filename-input" type="text" value="${escapeHtml(ui.driveFileNameDraft)}" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs" />
                       </div>
-                      <div class="flex flex-col justify-center gap-1.5 text-xs">
-                        <label class="inline-flex items-center gap-2 cursor-pointer">
-                          <input id="drive-autoload-chk" type="checkbox" ${driveConfig.autoLoadOnSignIn ? 'checked' : ''} />
-                          <span>Prompt to load Drive data after Sign-In</span>
-                        </label>
-                        <label class="inline-flex items-center gap-2 cursor-pointer">
-                          <input id="drive-autosave-chk" type="checkbox" ${driveConfig.autoSaveOnEdit ? 'checked' : ''} />
-                          <span>Auto-save to Drive after edits</span>
-                        </label>
+                      <div>
+                        <label class="block text-xs font-semibold text-slate-700 mb-1">Google Drive Folder Path (Optional)</label>
+                        <input id="drive-folderpath-input" type="text" value="${escapeHtml(ui.driveFolderPathDraft || '')}" placeholder="e.g. EMS Billing/Backups" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs" />
                       </div>
+                    </div>
+                    <div class="flex flex-wrap gap-4 pt-1 text-xs">
+                      <label class="inline-flex items-center gap-2 cursor-pointer">
+                        <input id="drive-autoload-chk" type="checkbox" ${driveConfig.autoLoadOnSignIn ? 'checked' : ''} />
+                        <span>Prompt to load Drive data after Sign-In</span>
+                      </label>
+                      <label class="inline-flex items-center gap-2 cursor-pointer">
+                        <input id="drive-autosave-chk" type="checkbox" ${driveConfig.autoSaveOnEdit ? 'checked' : ''} />
+                        <span>Auto-save to Drive after edits</span>
+                      </label>
+                    </div>
                     </div>
 
                     <!-- URL & Config Transfer Actions -->
@@ -3109,6 +3259,7 @@
             } else if (act === 'open-drive-modal') {
               ui.clientIdDraft = driveConfig.clientId;
               ui.driveFileNameDraft = driveConfig.fileName;
+              ui.driveFolderPathDraft = driveConfig.folderPath || '';
               ui.showDriveModal = true;
               render();
             } else if (act === 'close-drive-modal') {
@@ -3118,18 +3269,24 @@
               driveConfig.clientId = (document.getElementById('drive-client-id-input')?.value || '').trim();
               driveConfig.fileName =
                 (document.getElementById('drive-filename-input')?.value || '').trim() || DRIVE_FILE_NAME;
+              driveConfig.folderPath = (document.getElementById('drive-folderpath-input')?.value || '').trim();
+              driveConfig.folderId = '';
+              driveConfig.driveFileId = '';
               driveConfig.autoLoadOnSignIn = Boolean(document.getElementById('drive-autoload-chk')?.checked);
               driveConfig.autoSaveOnEdit = Boolean(document.getElementById('drive-autosave-chk')?.checked);
               ui.clientIdDraft = driveConfig.clientId;
               ui.driveFileNameDraft = driveConfig.fileName;
+              ui.driveFolderPathDraft = driveConfig.folderPath;
               saveDriveCfg();
               notify('Google Drive sync settings saved.');
             } else if (act === 'copy-share-url') {
               const cid = (document.getElementById('drive-client-id-input')?.value || ui.clientIdDraft || '').trim();
               const fn = (document.getElementById('drive-filename-input')?.value || ui.driveFileNameDraft || DRIVE_FILE_NAME).trim();
+              const fp = (document.getElementById('drive-folderpath-input')?.value || ui.driveFolderPathDraft || '').trim();
               const shareUrl = buildShareableConfigUrl({
                 clientId: cid,
                 fileName: fn,
+                folderPath: fp,
                 autoLoadOnSignIn: Boolean(document.getElementById('drive-autoload-chk')?.checked),
                 autoSaveOnEdit: Boolean(document.getElementById('drive-autosave-chk')?.checked)
               });
@@ -3139,6 +3296,7 @@
             } else if (act === 'copy-sync-cfg') {
               const cid = (document.getElementById('drive-client-id-input')?.value || ui.clientIdDraft || '').trim();
               const fn = (document.getElementById('drive-filename-input')?.value || ui.driveFileNameDraft || DRIVE_FILE_NAME).trim();
+              const fp = (document.getElementById('drive-folderpath-input')?.value || ui.driveFolderPathDraft || '').trim();
               const jsonStr = JSON.stringify(
                 {
                   app: 'EventServiceBillingStudio_DriveConfig',
@@ -3146,6 +3304,7 @@
                   driveSyncConfig: {
                     clientId: cid,
                     fileName: fn,
+                    folderPath: fp,
                     autoLoadOnSignIn: Boolean(document.getElementById('drive-autoload-chk')?.checked),
                     autoSaveOnEdit: Boolean(document.getElementById('drive-autosave-chk')?.checked)
                   }
@@ -3204,6 +3363,7 @@
             } else if (act === 'google-signout') {
               ui.driveSession.accessToken = '';
               ui.driveSession.expiresAt = 0;
+              saveDriveToken('', 0);
               ui.driveSession.statusMessage = 'Signed out';
               notify('Signed out of Google Drive.');
             } else if (act === 'drive-save-now') {
@@ -3585,6 +3745,10 @@
       }
 
       render();
+      // If we have a Client ID and no active saved token, try a silent reconnect on startup
+      if (driveConfig.clientId && (!ui.driveSession.accessToken || ui.driveSession.expiresAt <= Date.now() + 5000)) {
+        handleGoogleSignIn('none', true);
+      }
     })();
   </script>
 </body>
