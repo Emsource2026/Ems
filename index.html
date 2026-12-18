@@ -694,6 +694,9 @@
         challanStatusFilter: 'All',
         piStatusFilter: 'All',
         invStatusFilter: 'All',
+        challanSearch: '',
+        piSearch: '',
+        invSearch: '',
         editingDoc: null,
         docFormErrors: [],
         showQuickCustomer: false,
@@ -709,6 +712,7 @@
         },
         printDocId: null,
         showPrintSalesReport: false,
+        printRegisterTab: null,
         poForm: {
           id: null,
           poNumber: '',
@@ -1175,6 +1179,65 @@
         return db.poSoList.find((p) => p.id === id) || null;
       }
 
+      function matchesRegisterSearch(doc, rawQuery, stage) {
+        const q = String(rawQuery || '').trim().toLowerCase();
+        if (!q) return true;
+        const cust = getCustomer(doc.customerId);
+        const custName = (cust?.companyName || '').toLowerCase();
+        const eventName = (doc.eventName || '').toLowerCase();
+        const totals = computeDocumentTotals(doc, db.firmDetails.stateCode, cust?.stateCode);
+        const docNo = (
+          stage === 'Challan'
+            ? doc.challanNo || ''
+            : stage === 'PI'
+            ? doc.piNo || ''
+            : doc.invoiceNo || ''
+        ).toLowerCase();
+        const amtStr = totals.grandTotal.toFixed(2);
+        const amtInt = String(Math.round(totals.grandTotal));
+        const dateRaw = (doc.docDate || '').toLowerCase();
+        const dateDisp = formatDateDisplay(doc.docDate).toLowerCase();
+        return (
+          custName.includes(q) ||
+          eventName.includes(q) ||
+          docNo.includes(q) ||
+          (doc.challanNo || '').toLowerCase().includes(q) ||
+          (doc.piNo || '').toLowerCase().includes(q) ||
+          (doc.invoiceNo || '').toLowerCase().includes(q) ||
+          amtStr.includes(q) ||
+          amtInt.includes(q) ||
+          dateRaw.includes(q) ||
+          dateDisp.includes(q)
+        );
+      }
+
+      function getFilteredRegisterDocs(stage) {
+        const statusFilter =
+          stage === 'Challan'
+            ? ui.challanStatusFilter
+            : stage === 'PI'
+            ? ui.piStatusFilter
+            : ui.invStatusFilter;
+        const searchQuery =
+          stage === 'Challan'
+            ? ui.challanSearch
+            : stage === 'PI'
+            ? ui.piSearch
+            : ui.invSearch;
+
+        return db.documents.filter((d) => {
+          const hasStage =
+            stage === 'Challan'
+              ? d.docStage === 'Challan' || Boolean(d.challanNo)
+              : stage === 'PI'
+              ? d.docStage === 'PI' || Boolean(d.piNo)
+              : d.docStage === 'Invoice' || Boolean(d.invoiceNo);
+          if (!hasStage) return false;
+          if (statusFilter !== 'All' && d.status !== statusFilter) return false;
+          return matchesRegisterSearch(d, searchQuery, stage);
+        });
+      }
+
       // =========================================================================
       // RENDER ENGINE
       // =========================================================================
@@ -1370,12 +1433,7 @@
         // TAB 1B: CHALLAN (DATE, CHALLAN NO., AMOUNT, CONVERTED TO PI NO., STATUS)
         // ---------------------------------------------------------------------
         if (ui.activeTab === 'challans') {
-          const challanDocs = db.documents.filter((d) => {
-            const hasChallan = d.docStage === 'Challan' || Boolean(d.challanNo);
-            if (!hasChallan) return false;
-            if (ui.challanStatusFilter !== 'All' && d.status !== ui.challanStatusFilter) return false;
-            return true;
-          });
+          const challanDocs = getFilteredRegisterDocs('Challan');
 
           mainContent = `
             <div class="space-y-5">
@@ -1385,15 +1443,21 @@
                   <p class="text-sm text-slate-600">Shows Date, Challan No., Amount, Converted to PI No., and Status across all Challans.</p>
                 </div>
                 <div class="flex flex-wrap items-center gap-2">
-                  <select id="challan-status-filter" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
-                    <option value="All" ${ui.challanStatusFilter === 'All' ? 'selected' : ''}>All Statuses</option>
-                    <option value="Draft" ${ui.challanStatusFilter === 'Draft' ? 'selected' : ''}>Draft</option>
-                    <option value="Confirmed" ${ui.challanStatusFilter === 'Confirmed' ? 'selected' : ''}>Confirmed</option>
-                    <option value="Issued" ${ui.challanStatusFilter === 'Issued' ? 'selected' : ''}>Issued</option>
-                    <option value="Cancelled" ${ui.challanStatusFilter === 'Cancelled' ? 'selected' : ''}>Cancelled</option>
-                  </select>
-                  <button data-action="new-challan" class="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer">+ New Challan</button>
+                  <button data-action="export-register-excel" data-stage="Challan" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer">Export Excel</button>
+                  <button data-action="print-register-pdf" data-stage="Challan" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-900 hover:bg-slate-800 text-white cursor-pointer">Export PDF</button>
+                  <button data-action="new-challan" class="px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer">+ New Challan</button>
                 </div>
+              </div>
+
+              <div class="bg-white border border-slate-200 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <input id="challan-search-input" type="text" value="${escapeHtml(ui.challanSearch)}" placeholder="Search by Name, Challan No., Amount, or Date..." class="sm:col-span-2 w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+                <select id="challan-status-filter" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white">
+                  <option value="All" ${ui.challanStatusFilter === 'All' ? 'selected' : ''}>All Statuses</option>
+                  <option value="Draft" ${ui.challanStatusFilter === 'Draft' ? 'selected' : ''}>Draft</option>
+                  <option value="Confirmed" ${ui.challanStatusFilter === 'Confirmed' ? 'selected' : ''}>Confirmed</option>
+                  <option value="Issued" ${ui.challanStatusFilter === 'Issued' ? 'selected' : ''}>Issued</option>
+                  <option value="Cancelled" ${ui.challanStatusFilter === 'Cancelled' ? 'selected' : ''}>Cancelled</option>
+                </select>
               </div>
 
               <div class="bg-white border border-slate-200 rounded-2xl overflow-x-auto">
@@ -1464,12 +1528,7 @@
         // TAB 1C: PI (DATE, PI NO., AMOUNT, CONVERTED TO INV NO., STATUS)
         // ---------------------------------------------------------------------
         if (ui.activeTab === 'pis') {
-          const piDocs = db.documents.filter((d) => {
-            const hasPi = d.docStage === 'PI' || Boolean(d.piNo);
-            if (!hasPi) return false;
-            if (ui.piStatusFilter !== 'All' && d.status !== ui.piStatusFilter) return false;
-            return true;
-          });
+          const piDocs = getFilteredRegisterDocs('PI');
 
           mainContent = `
             <div class="space-y-5">
@@ -1478,15 +1537,21 @@
                   <h2 class="text-xl font-bold text-slate-900">Proforma Invoice (PI) Register</h2>
                   <p class="text-sm text-slate-600">Shows Date, PI No., Amount, Converted to Inv No., and Status across all Proforma Invoices.</p>
                 </div>
-                <div class="flex items-center gap-2">
-                  <select id="pi-status-filter" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
-                    <option value="All" ${ui.piStatusFilter === 'All' ? 'selected' : ''}>All Statuses</option>
-                    <option value="Draft" ${ui.piStatusFilter === 'Draft' ? 'selected' : ''}>Draft</option>
-                    <option value="Confirmed" ${ui.piStatusFilter === 'Confirmed' ? 'selected' : ''}>Confirmed</option>
-                    <option value="Issued" ${ui.piStatusFilter === 'Issued' ? 'selected' : ''}>Issued</option>
-                    <option value="Cancelled" ${ui.piStatusFilter === 'Cancelled' ? 'selected' : ''}>Cancelled</option>
-                  </select>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button data-action="export-register-excel" data-stage="PI" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer">Export Excel</button>
+                  <button data-action="print-register-pdf" data-stage="PI" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-900 hover:bg-slate-800 text-white cursor-pointer">Export PDF</button>
                 </div>
+              </div>
+
+              <div class="bg-white border border-slate-200 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <input id="pi-search-input" type="text" value="${escapeHtml(ui.piSearch)}" placeholder="Search by Name, PI No., Amount, or Date..." class="sm:col-span-2 w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+                <select id="pi-status-filter" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white">
+                  <option value="All" ${ui.piStatusFilter === 'All' ? 'selected' : ''}>All Statuses</option>
+                  <option value="Draft" ${ui.piStatusFilter === 'Draft' ? 'selected' : ''}>Draft</option>
+                  <option value="Confirmed" ${ui.piStatusFilter === 'Confirmed' ? 'selected' : ''}>Confirmed</option>
+                  <option value="Issued" ${ui.piStatusFilter === 'Issued' ? 'selected' : ''}>Issued</option>
+                  <option value="Cancelled" ${ui.piStatusFilter === 'Cancelled' ? 'selected' : ''}>Cancelled</option>
+                </select>
               </div>
 
               <div class="bg-white border border-slate-200 rounded-2xl overflow-x-auto">
@@ -1557,12 +1622,7 @@
         // TAB 1D: INVOICE (DATE, INV NO., AMOUNT, ISSUED, CANCELLED & STATUSES)
         // ---------------------------------------------------------------------
         if (ui.activeTab === 'invoices') {
-          const invDocs = db.documents.filter((d) => {
-            const hasInv = d.docStage === 'Invoice' || Boolean(d.invoiceNo);
-            if (!hasInv) return false;
-            if (ui.invStatusFilter !== 'All' && d.status !== ui.invStatusFilter) return false;
-            return true;
-          });
+          const invDocs = getFilteredRegisterDocs('Invoice');
 
           mainContent = `
             <div class="space-y-5">
@@ -1571,15 +1631,21 @@
                   <h2 class="text-xl font-bold text-slate-900">Tax Invoice Register</h2>
                   <p class="text-sm text-slate-600">Shows Date, Inv No., Amount, Issued, Cancelled, and all Invoice Statuses.</p>
                 </div>
-                <div class="flex items-center gap-2">
-                  <select id="inv-status-filter" class="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">
-                    <option value="All" ${ui.invStatusFilter === 'All' ? 'selected' : ''}>All Statuses (Issued / Cancelled / Draft / Confirmed)</option>
-                    <option value="Issued" ${ui.invStatusFilter === 'Issued' ? 'selected' : ''}>Issued</option>
-                    <option value="Cancelled" ${ui.invStatusFilter === 'Cancelled' ? 'selected' : ''}>Cancelled</option>
-                    <option value="Confirmed" ${ui.invStatusFilter === 'Confirmed' ? 'selected' : ''}>Confirmed</option>
-                    <option value="Draft" ${ui.invStatusFilter === 'Draft' ? 'selected' : ''}>Draft</option>
-                  </select>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button data-action="export-register-excel" data-stage="Invoice" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer">Export Excel</button>
+                  <button data-action="print-register-pdf" data-stage="Invoice" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-900 hover:bg-slate-800 text-white cursor-pointer">Export PDF</button>
                 </div>
+              </div>
+
+              <div class="bg-white border border-slate-200 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <input id="inv-search-input" type="text" value="${escapeHtml(ui.invSearch)}" placeholder="Search by Name, Inv No., Amount, or Date..." class="sm:col-span-2 w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+                <select id="inv-status-filter" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white">
+                  <option value="All" ${ui.invStatusFilter === 'All' ? 'selected' : ''}>All Statuses (Issued / Cancelled / Draft / Confirmed)</option>
+                  <option value="Issued" ${ui.invStatusFilter === 'Issued' ? 'selected' : ''}>Issued</option>
+                  <option value="Cancelled" ${ui.invStatusFilter === 'Cancelled' ? 'selected' : ''}>Cancelled</option>
+                  <option value="Confirmed" ${ui.invStatusFilter === 'Confirmed' ? 'selected' : ''}>Confirmed</option>
+                  <option value="Draft" ${ui.invStatusFilter === 'Draft' ? 'selected' : ''}>Draft</option>
+                </select>
               </div>
 
               <div class="bg-white border border-slate-200 rounded-2xl overflow-x-auto">
@@ -2877,6 +2943,97 @@
             </div>`;
         }
 
+        // ---------------------------------------------------------------------
+        // PRINTABLE REGISTER PDF PREVIEW MODAL (CHALLAN / PI / INVOICE)
+        // ---------------------------------------------------------------------
+        let printRegisterModalHtml = '';
+        if (ui.printRegisterTab) {
+          const stg = ui.printRegisterTab;
+          const rows = getFilteredRegisterDocs(stg).map((doc) => {
+            const cust = getCustomer(doc.customerId);
+            const t = computeDocumentTotals(doc, db.firmDetails.stateCode, cust?.stateCode);
+            return { doc, cust, t };
+          });
+          const totGrand = rows.reduce((a, r) => a + r.t.grandTotal, 0);
+          const activeQuery =
+            stg === 'Challan' ? ui.challanSearch : stg === 'PI' ? ui.piSearch : ui.invSearch;
+
+          printRegisterModalHtml = `
+            <div class="fixed inset-0 z-50 bg-slate-950/75 flex items-start justify-center p-2 sm:p-6 overflow-y-auto">
+              <div class="bg-white w-full max-w-4xl rounded-2xl shadow-2xl overflow-hidden my-4">
+                <div class="px-4 sm:px-6 py-3.5 bg-slate-900 text-white flex items-center justify-between no-print">
+                  <span class="text-sm font-bold">${stg} Register PDF Preview</span>
+                  <div class="flex gap-2">
+                    <button data-action="window-print" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white cursor-pointer">Print / Save as PDF</button>
+                    <button data-action="close-print-register" class="px-2.5 py-1 rounded-lg text-slate-300 hover:text-white cursor-pointer">✕</button>
+                  </div>
+                </div>
+                <div class="printable-area p-6 sm:p-8 space-y-5 text-slate-900">
+                  <div class="flex items-start justify-between pb-4 border-b-2 border-slate-900">
+                    <div class="flex items-center gap-3">
+                      ${db.firmDetails.logoBase64 ? `<img src="${db.firmDetails.logoBase64}" class="w-48 h-12 object-contain" />` : ''}
+                      <div>
+                        <h2 class="text-lg font-extrabold">${escapeHtml(db.firmDetails.firmName)}</h2>
+                        <p class="text-xs text-slate-600">${stg} Register${activeQuery ? ` • Search: "${escapeHtml(activeQuery)}"` : ''}</p>
+                      </div>
+                    </div>
+                    <div class="text-xs text-slate-600 text-right">
+                      <div>Records: <strong>${rows.length}</strong></div>
+                    </div>
+                  </div>
+                  <table class="w-full text-left border-collapse text-xs border border-slate-300">
+                    <thead>
+                      <tr class="bg-slate-100 border-b border-slate-300 font-bold">
+                        <th class="py-2 px-2.5">Date</th>
+                        <th class="py-2 px-2.5">${stg} No.</th>
+                        <th class="py-2 px-2.5">Customer &amp; Event</th>
+                        <th class="py-2 px-2.5">${stg === 'Challan' ? 'Converted to PI No.' : stg === 'PI' ? 'Converted to Inv No.' : 'Issued / Cancelled'}</th>
+                        <th class="py-2 px-2.5">Status</th>
+                        <th class="py-2 px-2.5 text-right">Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-200">
+                      ${
+                        rows.length === 0
+                          ? `<tr><td colspan="6" class="py-6 text-center text-slate-500">No matching records.</td></tr>`
+                          : rows
+                              .map(({ doc, cust, t }) => {
+                                const docNo = stg === 'Challan' ? doc.challanNo : stg === 'PI' ? doc.piNo : doc.invoiceNo;
+                                const refCol =
+                                  stg === 'Challan'
+                                    ? doc.piNo || 'Not Converted'
+                                    : stg === 'PI'
+                                    ? doc.invoiceNo || 'Not Converted'
+                                    : doc.status === 'Issued'
+                                    ? 'Issued'
+                                    : doc.status === 'Cancelled'
+                                    ? 'Cancelled'
+                                    : '—';
+                                return `
+                                <tr>
+                                  <td class="py-2 px-2.5">${formatDateDisplay(doc.docDate)}</td>
+                                  <td class="py-2 px-2.5 font-semibold">${escapeHtml(docNo || '-')}</td>
+                                  <td class="py-2 px-2.5"><strong>${escapeHtml(cust?.companyName || '-')}</strong><div class="text-[11px] text-slate-500">${escapeHtml(doc.eventName || '')}</div></td>
+                                  <td class="py-2 px-2.5">${escapeHtml(refCol)}</td>
+                                  <td class="py-2 px-2.5">${escapeHtml(doc.status)}</td>
+                                  <td class="py-2 px-2.5 text-right font-bold">${formatINR(t.grandTotal)}</td>
+                                </tr>`;
+                              })
+                              .join('')
+                      }
+                    </tbody>
+                    <tfoot>
+                      <tr class="bg-slate-100 border-t-2 border-slate-900 font-extrabold">
+                        <td colspan="5" class="py-2.5 px-2.5 text-right">Total Amount</td>
+                        <td class="py-2.5 px-2.5 text-right">${formatINR(totGrand)}</td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              </div>
+            </div>`;
+        }
+
         // Assemble Full Page
         root.innerHTML = `
           <header class="bg-slate-900 text-white border-b border-slate-800 no-print">
@@ -2992,6 +3149,7 @@
           <div class="no-print">${editorModalHtml}</div>
           <div class="print-only-wrap">${printModalHtml}</div>
           <div class="print-only-wrap">${printReportModalHtml}</div>
+          <div class="print-only-wrap">${printRegisterModalHtml}</div>
           <div class="no-print">${driveModalHtml}</div>
         `;
 
@@ -3267,6 +3425,45 @@
             } else if (act === 'close-print-report') {
               ui.showPrintSalesReport = false;
               render();
+            } else if (act === 'export-register-excel') {
+              const stg = el.getAttribute('data-stage');
+              const rows = getFilteredRegisterDocs(stg);
+              const headers =
+                stg === 'Challan'
+                  ? 'Date,Challan No,Customer,Event,Amount,Converted to PI No,Status'
+                  : stg === 'PI'
+                  ? 'Date,PI No,Customer,Event,Amount,Converted to Inv No,Status'
+                  : 'Date,Inv No,Customer,Event,Amount,Issued,Cancelled,Status';
+              const csvLines = [
+                headers,
+                ...rows.map((doc) => {
+                  const cust = getCustomer(doc.customerId);
+                  const t = computeDocumentTotals(doc, db.firmDetails.stateCode, cust?.stateCode);
+                  const cName = `"${(cust?.companyName || '').replace(/"/g, '""')}"`;
+                  const evName = `"${(doc.eventName || '').replace(/"/g, '""')}"`;
+                  if (stg === 'Challan') {
+                    return [doc.docDate, doc.challanNo || '', cName, evName, t.grandTotal.toFixed(2), doc.piNo || 'Not Converted', doc.status].join(',');
+                  }
+                  if (stg === 'PI') {
+                    return [doc.docDate, doc.piNo || '', cName, evName, t.grandTotal.toFixed(2), doc.invoiceNo || 'Not Converted', doc.status].join(',');
+                  }
+                  return [doc.docDate, doc.invoiceNo || '', cName, evName, t.grandTotal.toFixed(2), doc.status === 'Issued' ? 'Yes' : 'No', doc.status === 'Cancelled' ? 'Yes' : 'No', doc.status].join(',');
+                })
+              ];
+              const blob = new Blob(['\uFEFF' + csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `${stg}_Register_${todayStr()}.csv`;
+              a.click();
+              URL.revokeObjectURL(url);
+              notify(`${stg} register exported for Excel.`);
+            } else if (act === 'print-register-pdf') {
+              ui.printRegisterTab = el.getAttribute('data-stage');
+              render();
+            } else if (act === 'close-print-register') {
+              ui.printRegisterTab = null;
+              render();
             } else if (act === 'remove-logo') {
               db.firmDetails.logoBase64 = '';
               saveDb();
@@ -3450,6 +3647,43 @@
         if (piStsSel) piStsSel.onchange = (e) => { ui.piStatusFilter = e.target.value; render(); };
         const invStsSel = document.getElementById('inv-status-filter');
         if (invStsSel) invStsSel.onchange = (e) => { ui.invStatusFilter = e.target.value; render(); };
+
+        const challanSearchInp = document.getElementById('challan-search-input');
+        if (challanSearchInp) {
+          challanSearchInp.oninput = (e) => {
+            ui.challanSearch = e.target.value;
+            render();
+            const again = document.getElementById('challan-search-input');
+            if (again) {
+              again.focus();
+              again.setSelectionRange(again.value.length, again.value.length);
+            }
+          };
+        }
+        const piSearchInp = document.getElementById('pi-search-input');
+        if (piSearchInp) {
+          piSearchInp.oninput = (e) => {
+            ui.piSearch = e.target.value;
+            render();
+            const again = document.getElementById('pi-search-input');
+            if (again) {
+              again.focus();
+              again.setSelectionRange(again.value.length, again.value.length);
+            }
+          };
+        }
+        const invSearchInp = document.getElementById('inv-search-input');
+        if (invSearchInp) {
+          invSearchInp.oninput = (e) => {
+            ui.invSearch = e.target.value;
+            render();
+            const again = document.getElementById('inv-search-input');
+            if (again) {
+              again.focus();
+              again.setSelectionRange(again.value.length, again.value.length);
+            }
+          };
+        }
 
         // Restore JSON file input
         const restoreInp = document.getElementById('restore-json-input');
